@@ -1,9 +1,14 @@
 name: Build FreeRDP against Python libraries
 on: [push]
 
+permissions:
+  contents: read
+
 jobs:
   freerdp:
     name: Build FreeRDP
+    outputs:
+      hashes: ${{ steps.hash.outputs.hashes }}
     env:
       PYTHON: "3.13"
     runs-on: windows-2022
@@ -42,8 +47,70 @@ jobs:
         run: |
           ./python.sh -m builder assemble_freerdp
 
+      - name: Build binary wheel
+        shell: sh
+        run: |
+          ./python.sh -m builder.wheel --source freerdp-final --name binario-freerdp --version 3.15.0 --output dist
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: binario-freerdp
+          path: dist/*.whl
+
+      - id: hash
+        name: Hash wheel for provenance
+        shell: sh
+        run: |
+          ./python.sh - <<'PY'
+          import base64
+          import hashlib
+          import os
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          subjects = "".join(
+              f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel.name}\n"
+              for wheel in wheels
+          )
+          encoded = base64.b64encode(subjects.encode()).decode()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"hashes={encoded}\n")
+          PY
+
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
           name: freerdp
           path: freerdp-final
+
+  provenance:
+    needs: freerdp
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
+    with:
+      base64-subjects: ${{ needs.freerdp.outputs.hashes }}
+
+  publish:
+    needs: [freerdp, provenance]
+    if: github.ref == 'refs/tags/binario-freerdp-3.15.0'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/binario-freerdp
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: binario-freerdp
+          path: dist
+
+      - name: Publish to PyPI with attestations
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true

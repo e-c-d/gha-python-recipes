@@ -1,9 +1,14 @@
 name: Build SQLCipher against Python libraries
 on: [push]
 
+permissions:
+  contents: read
+
 jobs:
   sqlcipher:
     name: Build SQLCipher
+    outputs:
+      hashes: ${{ steps.hash.outputs.hashes }}
     env:
       PYTHON: "3.13"
     runs-on: windows-2022
@@ -40,6 +45,37 @@ jobs:
         shell: sh
         run: |
           ./python.sh -m builder assemble_sqlcipher
+
+      - name: Build binary wheel
+        shell: sh
+        run: |
+          ./python.sh -m builder.wheel --source sqlcipher-final --name binario-sqlcipher --version 4.9.0 --output dist
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: binario-sqlcipher
+          path: dist/*.whl
+
+      - id: hash
+        name: Hash wheel for provenance
+        shell: sh
+        run: |
+          ./python.sh - <<'PY'
+          import base64
+          import hashlib
+          import os
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          subjects = "".join(
+              f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel.name}\n"
+              for wheel in wheels
+          )
+          encoded = base64.b64encode(subjects.encode()).decode()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"hashes={encoded}\n")
+          PY
 
       - name: Upload build
         uses: actions/upload-artifact@v4
@@ -88,3 +124,34 @@ jobs:
           Get-ChildItem -LiteralPath "." -Recurse -Include @(".exe", ".dll")
 
           & ./testfixture.exe test/sqlcipher.test
+
+  provenance:
+    needs: sqlcipher
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
+    with:
+      base64-subjects: ${{ needs.sqlcipher.outputs.hashes }}
+
+  publish:
+    needs: [sqlcipher, provenance]
+    if: github.ref == 'refs/tags/binario-sqlcipher-4.9.0'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/binario-sqlcipher
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: binario-sqlcipher
+          path: dist
+
+      - name: Publish to PyPI with attestations
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true
